@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Drone Reflorestador — Labirinto</title>
+<style>
+  html,body { height:100%; margin:0; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial; background:linear-gradient(#e6f7ec,#cfeee0); display:flex; align-items:center; justify-content:center; }
+  #ui { position:absolute; top:12px; left:12px; background:rgba(255,255,255,0.9); padding:10px; border-radius:10px; box-shadow:0 6px 18px rgba(0,0,0,0.12); }
+  button{ margin:4px; padding:6px 10px; border-radius:6px; border:1px solid #bcd; background:white; cursor:pointer; }
+  #canvasWrap { display:flex; align-items:center; justify-content:center; }
+  canvas { border-radius:12px; box-shadow:0 12px 30px rgba(0,0,0,0.15); background:linear-gradient(#c7f0d7,#9fe0bb); touch-action:none; }
+  #hint{ font-size:13px; color:#333; margin-top:6px; }
+  .small { font-size:12px; color:#555; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <div><strong>Drone Reflorestador</strong> — leve a bomba ao centro</div>
+  <div id="status" class="small">Fase 1 • Energia: 100%</div>
+  <div style="margin-top:6px;">
+    <button id="restart">Reiniciar</button>
+    <button id="next">Próxima Fase</button>
+    <button id="toggleHelp">Ajuda</button>
+  </div>
+  <div id="hint" style="display:none;">
+    Use setas / WASD. Toque no celular para movimentar. Chegue ao centro para plantar.
+  </div>
+</div>
+
+<div id="canvasWrap">
+  <canvas id="c" width="720" height="720"></canvas>
+</div>
+
+<script>
+/*
+ Drone Reflorestador - Labirinto
+ - Geração de labirinto (recursive backtracker)
+ - Movimento baseado em células com checagem de paredes
+ - Objetivo: chegar à célula central para plantar árvore
+*/
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', {alpha:false});
+let cw = canvas.width, ch = canvas.height;
+
+let cellSize = 36; // tamanho da célula — será ajustado conforme fase
+let cols, rows;
+
+let maze = [];
+let stack = [];
+let player;
+let goalCell;
+let phase = 1;
+let energy = 100;
+let animatingPlant = false;
+let birds = []; // obstáculos móveis
+let windzones = []; // ventos que empurram
+
+// --- Utilities
+function randInt(a,b){ return Math.floor(Math.random()*(b-a+1))+a; }
+
+// --- Maze cell representation
+class Cell {
+  constructor(c,r){
+    this.c = c; this.r = r;
+    this.walls = {top:true,right:true,bottom:true,left:true};
+    this.visited = false;
+  }
+  draw(x,y,sz){
+    ctx.lineWidth = Math.max(2, Math.floor(sz/12));
+    ctx.strokeStyle = '#0b6b3a';
+    // floor color
+    ctx.fillStyle = '#e6f8ea';
+    ctx.fillRect(x,y,sz,sz);
+    // walls
+    ctx.beginPath();
+    if(this.walls.top){ ctx.moveTo(x,y); ctx.lineTo(x+sz,y); }
+    if(this.walls.right){ ctx.moveTo(x+sz,y); ctx.lineTo(x+sz,y+sz); }
+    if(this.walls.bottom){ ctx.moveTo(x+sz,y+sz); ctx.lineTo(x,y+sz); }
+    if(this.walls.left){ ctx.moveTo(x,y+sz); ctx.lineTo(x,y); }
+    ctx.stroke();
+  }
+}
+
+// --- Maze generation (recursive backtracker)
+function index(c,r){ if(c<0||r<0||c>=cols||r>=rows) return -1; return r*cols + c; }
+function neighborCells(cell){
+  const {c,r} = cell;
+  const list = [];
+  const check = [
+    [0,-1,'top','bottom'],
+    [1,0,'right','left'],
+    [0,1,'bottom','top'],
+    [-1,0,'left','right']
+  ];
+  for(const [dc,dr,wall,opp] of check){
+    const ni = index(c+dc,r+dr);
+    if(ni>=0 && !maze[ni].visited) list.push({cell:maze[ni],wall,opp});
+  }
+  return list;
+}
+
+function generateMaze(){
+  maze = [];
+  cols = Math.floor(cw / cellSize);
+  rows = Math.floor(ch / cellSize);
+  // Force odd dims so center is cell-like
+  if(cols % 2 === 0) cols--;
+  if(rows % 2 === 0) rows--;
+  // recalc cellSize to fit nicely if needed
+  cellSize = Math.floor(Math.min(cw/cols, ch/rows));
+  // rebuild
+  for(let r=0;r<rows;r++) for(let c=0;c<cols;c++) maze.push(new Cell(c,r));
+  // start from top-left
+  let current = maze[0];
+  current.visited = true;
+  stack = [current];
+  while(stack.length){
+    const cur = stack[stack.length-1];
+    const nbs = neighborCells(cur);
+    if(nbs.length){
+      const pick = nbs[randInt(0,nbs.length-1)];
+      // remove walls
+      cur.walls[pick.wall] = false;
+      pick.cell.walls[pick.opp] = false;
+      pick.cell.visited = true;
+      stack.push(pick.cell);
+    } else {
+      stack.pop();
+    }
+  }
+  // set goal at center cell
+  const centerC = Math.floor(cols/2), centerR = Math.floor(rows/2);
+  goalCell = maze[index(centerC, centerR)];
+  // place player at entrance (0,0)
+  player = {c:0, r:0, x:0, y:0, px:0, py:0, moving:false};
+  player.x = player.c * cellSize + cellSize/2;
+  player.y = player.r * cellSize + cellSize/2;
+  player.px = player.x; player.py = player.y;
+  energy = 100;
+  animatingPlant = false;
+  createBirdsAndWinds();
+}
+
+// --- Draw everything
+function draw(){
+  ctx.clearRect(0,0,cw,ch);
+  // background subtle grid
+  ctx.fillStyle = '#dff8e6';
+  ctx.fillRect(0,0,cw,ch);
+
+  // draw maze cells
+  for(const cell of maze){
+    const x = cell.c * cellSize;
+    const y = cell.r * cellSize;
+    cell.draw(x,y,cellSize);
+  }
+
+  // draw center goal (trees placeholder)
+  const gx = goalCell.c*cellSize + cellSize/2;
+  const gy = goalCell.r*cellSize + cellSize/2;
+  // circle ground
+  ctx.beginPath();
+  ctx.fillStyle = '#b3e6b9';
+  ctx.arc(gx,gy,cellSize*0.55,0,Math.PI*2);
+  ctx.fill();
+  // trees: if planting animation done, draw multiple trees
+  if(animatingPlant){
+    // growing animation handled elsewhere; draw small saplings
+    drawTrees(gx,gy, true);
+  } else {
+    drawTrees(gx,gy, false);
+  }
+
+  // draw wind zones
+  for(const w of windzones){
+    ctx.save();
+    ctx.globalAlpha = 0.14;
+    ctx.fillStyle = '#9fdff0';
+    ctx.fillRect(w.x*w.cell+4, w.y*w.cell+4, w.w*w.cell-8, w.h*w.cell-8);
+    ctx.restore();
+  }
+
+  // draw birds
+  for(const b of birds){
+    drawBird(b.x, b.y, b.dir);
+  }
+
+  // draw player drone
+  drawDrone(player.x, player.y);
+
+  // HUD
+  document.getElementById('status').textContent = `Fase ${phase} • Energia: ${Math.max(0, Math.floor(energy))}%`;
+}
+
+function drawDrone(x,y){
+  ctx.save();
+  ctx.translate(x,y);
+  // drone body
+  ctx.beginPath();
+  ctx.fillStyle = '#2b6bff';
+  ctx.ellipse(0,0, cellSize*0.28, cellSize*0.18, 0, 0, Math.PI*2);
+  ctx.fill();
+  // rotors
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(-cellSize*0.28, -cellSize*0.18, cellSize*0.08, cellSize*0.03, 0,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cellSize*0.28, -cellSize*0.18, cellSize*0.08, cellSize*0.03, 0,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(-cellSize*0.28, +cellSize*0.18, cellSize*0.08, cellSize*0.03, 0,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cellSize*0.28, cellSize*0.18, cellSize*0.08, cellSize*0.03, 0,0,Math.PI*2); ctx.fill();
+  // payload (bomba de semente)
+  ctx.fillStyle = '#f2c94c';
+  ctx.fillRect(-cellSize*0.07, cellSize*0.12, cellSize*0.14, cellSize*0.12);
+  ctx.restore();
+}
+
+function drawTrees(cx,cy,small){
+  // draw a few stylized trees on the goal spot
+  const scale = small ? 0.5 : 1;
+  const count = small ? 2 : 3;
+  for(let i=0;i<count;i++){
+    const dx = (i-1)*(cellSize*0.3)*scale;
+    const ty = cy + (small ? cellSize*0.08 : 0);
+    // trunk
+    ctx.fillStyle = '#7b4f30';
+    ctx.fillRect(cx+dx - cellSize*0.05*scale, ty, cellSize*0.1*scale, cellSize*0.28*scale);
+    // crown
+    ctx.beginPath();
+    ctx.fillStyle = '#2ea44f';
+    ctx.arc(cx+dx, ty - cellSize*0.06*scale, cellSize*0.18*scale, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+function drawBird(x,y,dir){
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.rotate(dir === 1 ? 0 : Math.PI);
+  ctx.beginPath();
+  ctx.moveTo(-10,0);
+  ctx.quadraticCurveTo(-2,-6,10,0);
+  ctx.quadraticCurveTo(-2,6,-10,0);
+  ctx.fillStyle = '#333';
+  ctx.fill();
+  ctx.restore();
+}
+
+// --- Movement & collisions
+function canMoveFrom(cell, dir){
+  const c = maze[index(cell.c, cell.r)];
+  if(!c) return false;
+  if(dir === 'up') return !c.walls.top;
+  if(dir === 'right') return !c.walls.right;
+  if(dir === 'down') return !c.walls.bottom;
+  if(dir === 'left') return !c.walls.left;
+  return false;
+}
+
+function moveAttempt(dir){
+  if(player.moving || animatingPlant) return;
+  let nc = player.c, nr = player.r;
+  if(dir==='up') nr--;
+  if(dir==='down') nr++;
+  if(dir==='left') nc--;
+  if(dir==='right') nc++;
+  const targetIdx = index(nc,nr);
+  if(targetIdx<0) return;
+  // check wall between
+  if(!canMoveFrom({c:player.c,r:player.r}, dir)) return;
+  // move
+  player.c = nc; player.r = nr;
+  player.px = player.x; player.py = player.y;
+  player.x = player.c * cellSize + cellSize/2;
+  player.y = player.r * cellSize + cellSize/2;
+  player.moving = true;
+  // energy costs
+  energy -= 1 + phase*0.2;
+  if(energy < 0) energy = 0;
+  // check birds collision immediate
+  checkCollisions();
+  // check goal
+  if(player.c === goalCell.c && player.r === goalCell.r){
+    triggerPlanting();
+  }
+}
+
+function checkCollisions(){
+  // birds
+  for(const b of birds){
+    const dist = Math.hypot(player.x - b.x, player.y - b.y);
+    if(dist < cellSize*0.45){
+      // hit - push back to start
+      flashMessage('Pássaro atingiu o drone! Voltando ao início.');
+      player.c = 0; player.r = 0;
+      player.x = player.c*cellSize + cellSize/2;
+      player.y = player.r*cellSize + cellSize/2;
+      energy -= 8;
+    }
+  }
+}
+
+// --- Simple birds & wind
+function createBirdsAndWinds(){
+  birds = [];
+  windzones = [];
+  // birds count depends on phase
+  const bcount = Math.min(6, Math.floor(phase*1.2));
+  for(let i=0;i<bcount;i++){
+    const cx = randInt(1, cols-2), cr = randInt(1, rows-2);
+    birds.push({
+      x: cx*cellSize + cellSize/2,
+      y: cr*cellSize + cellSize/2,
+      dir: Math.random()<0.5?1:-1,
+      speed: 0.6 + Math.random()*0.8
+    });
+  }
+  // a few windzones
+  const wcount = Math.min(3, Math.floor(phase/2)+1);
+  for(let i=0;i<wcount;i++){
+    const x = randInt(0, cols-3), y = randInt(0, rows-3);
+    windzones.push({x,y,w:randInt(2,3),h:randInt(1,2), cell: cellSize, strength: 0.6 + Math.random()*0.8});
+  }
+}
+
+// --- Planting animation
+function triggerPlanting(){
+  if(animatingPlant) return;
+  animatingPlant = true;
+  let grow = 0;
+  const growAnim = setInterval(()=>{
+    grow += 0.08;
+    if(grow >= 1){
+      clearInterval(growAnim);
+      setTimeout(()=>{
+        animatingPlant = false;
+        phase++;
+        flashMessage('Planted! Preparando próxima fase...');
+        // increase difficulty by reducing cellSize slightly if possible
+        cellSize = Math.max(22, Math.floor(cellSize*0.95));
+        generateMaze();
+      }, 700);
+    }
+  }, 80);
+}
+
+// --- Simple message flash
+let msgTimeout = null;
+function flashMessage(text){
+  const ui = document.getElementById('status');
+  const old = ui.textContent;
+  ui.textContent = text;
+  if(msgTimeout) clearTimeout(msgTimeout);
+  msgTimeout = setTimeout(()=>{ ui.textContent = `Fase ${phase} • Energia: ${Math.max(0, Math.floor(energy))}%`; }, 1800);
+}
+
+// --- Game loop
+let lastTime = 0;
+function update(dt){
+  // birds move
+  for(const b of birds){
+    b.x += b.dir * b.speed * (dt/16);
+    if(b.x < cellSize || b.x > cw-cellSize){
+      b.dir *= -1;
+    }
+  }
+  // wind zones effect: if player inside wind, push slightly
+  for(const w of windzones){
+    const left = w.x*cellSize, top = w.y*cellSize, right = left + w.w*cellSize, bottom = top + w.h*cellSize;
+    if(player.x > left && player.x < right && player.y > top && player.y < bottom){
+      // push toward center of zone
+      const cx = (left+right)/2, cy = (top+bottom)/2;
+      const dx = player.x - cx, dy = player.y - cy;
+      const forceX = (dx>0?1:-1) * w.strength * 0.02 * (dt/16);
+      const forceY = (dy>0?1:-1) * w.strength * 0.02 * (dt/16);
+      player.x += forceX * cellSize;
+      player.y += forceY * cellSize;
+    }
+  }
+  // smooth movement lerp back to grid position
+  if(player.moving){
+    const targetX = player.c * cellSize + cellSize/2;
+    const targetY = player.r * cellSize + cellSize/2;
+    const speed = 0.35 * cellSize;
+    const dx = targetX - player.px, dy = targetY - player.py;
+    const dist = Math.hypot(dx,dy);
+    if(dist < 1){
+      player.x = targetX; player.y = targetY; player.px = player.x; player.py = player.y;
+      player.moving = false;
+    } else {
+      const t = Math.min(1, (speed * (dt/16))/dist);
+      player.px += dx * t; player.py += dy * t;
+      player.x = player.px; player.y = player.py;
+    }
+  }
+}
+
+function frame(ts){
+  const dt = ts - lastTime || 16;
+  lastTime = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// --- Input handling
+window.addEventListener('keydown', (e)=>{
+  if(e.key === 'ArrowUp' || e.key === 'w') moveAttempt('up');
+  if(e.key === 'ArrowRight' || e.key === 'd') moveAttempt('right');
+  if(e.key === 'ArrowDown' || e.key === 's') moveAttempt('down');
+  if(e.key === 'ArrowLeft' || e.key === 'a') moveAttempt('left');
+});
+
+canvas.addEventListener('touchstart', handleTouch, {passive:false});
+canvas.addEventListener('touchmove', (e)=>e.preventDefault(), {passive:false});
+let touchStart = null;
+function handleTouch(e){
+  e.preventDefault();
+  const t = e.touches[0];
+  if(!t) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = t.clientX - rect.left, y = t.clientY - rect.top;
+  if(!touchStart){ touchStart = {x,y, time:Date.now()}; return; }
+  // simple: if tapped a cell near player, move toward it if adjacent; else swipe detection
+  const px = player.x, py = player.y;
+  const dx = x - px, dy = y - py;
+  if(Math.abs(dx) > Math.abs(dy)){
+    if(dx > 10) moveAttempt('right'); else if(dx < -10) moveAttempt('left');
+  } else {
+    if(dy > 10) moveAttempt('down'); else if(dy < -10) moveAttempt('up');
+  }
+  touchStart = null;
+}
+
+// ui buttons
+document.getElementById('restart').addEventListener('click', ()=>{ phase=1; cellSize=36; generateMaze(); flashMessage('Jogo reiniciado'); });
+document.getElementById('next').addEventListener('click', ()=>{ phase++; flashMessage('Ir para próxima fase'); cellSize = Math.max(22, Math.floor(cellSize*0.95)); generateMaze(); });
+document.getElementById('toggleHelp').addEventListener('click', ()=>{ const h=document.getElementById('hint'); h.style.display = h.style.display==='none'?'block':'none'; });
+
+// responsiveness
+function resize(){
+  // keep canvas square and fit viewport
+  const minSide = Math.min(window.innerWidth-36, window.innerHeight-36);
+  canvas.width = canvas.height = Math.max(320, Math.floor(minSide * 0.86));
+  cw = canvas.width; ch = canvas.height;
+  // recompute cellSize to keep maze scaling if already exists
+  generateMaze();
+}
+window.addEventListener('resize', ()=>{ resize(); });
+
+/* Initialize */
+resize();
+requestAnimationFrame(frame);
+
+</script>
+
+</body>
+</html>
